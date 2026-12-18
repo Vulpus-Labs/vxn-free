@@ -23,6 +23,10 @@
 //!
 //! The output lags the input by nothing: the dry path is direct, and every
 //! voice reads at least [`FLOOR`] back.
+//!
+//! Below [`MIN_RATE`] the voices' floor is not longer than the analysis's
+//! lag, so the engine cannot honour that guarantee: it passes audio
+//! through unchanged instead (see [`CharmEngine::new`]).
 
 use std::f32::consts::FRAC_PI_4;
 
@@ -53,6 +57,12 @@ pub const MID_HIGH_XOVER: f32 = 2500.0;
 /// The longest delay a voice can have, seconds: the floor plus SPREAD's
 /// top.
 const MAX_DELAY: f64 = FLOOR + 2.0;
+/// The lowest sample rate the effect runs at, Hz. Below it [`FLOOR`] is
+/// not longer, in samples, than the analysis's lag plus a tick (ticket
+/// 0051 measured it: the assertion in [`CharmEngine::new`] holds from
+/// 14 799.75 Hz up, and its neighbour from 16.5 Hz up), and the engine
+/// passes audio through dry.
+pub const MIN_RATE: f32 = 14_800.0;
 /// Each band's flock has its own turbulence.
 const SEEDS: [u32; BANDS] = [0x9E37_79B9, 0x85EB_CA6B];
 
@@ -258,6 +268,9 @@ fn pan_gains(pan: f32) -> (f32, f32) {
 #[derive(Debug)]
 pub struct CharmEngine {
     sample_rate: f32,
+    /// Built for a rate below [`MIN_RATE`] (or none): `process` leaves the
+    /// audio as it is. Decided once, in `new`.
+    dry: bool,
     low: Crossover,
     split: Crossover,
     bands: [Band; BANDS],
@@ -306,7 +319,13 @@ impl CharmEngine {
     /// none.
     pub const LATENCY: u32 = 0;
 
+    /// Below [`MIN_RATE`], or at a rate that is not a number, the engine is
+    /// dry: it passes audio through unchanged, still with no latency, and
+    /// is otherwise built as for [`MIN_RATE`], so nothing in it sees an
+    /// absurd rate. At and above [`MIN_RATE`] it is as it always was.
     pub fn new(sample_rate: f32) -> Self {
+        let dry = sample_rate.is_nan() || sample_rate < MIN_RATE;
+        let sample_rate = if dry { MIN_RATE } else { sample_rate };
         let tick_rate = sample_rate / TICK as f32;
         let glide = |v| Glide::new(v, GLIDE_MS, tick_rate);
         let voices = default_of(VOICES).round() as usize + MIN_VOICES;
@@ -329,6 +348,7 @@ impl CharmEngine {
         );
         Self {
             sample_rate,
+            dry,
             low: Crossover::new(low_xover, sample_rate),
             split: Crossover::new(MID_HIGH_XOVER, sample_rate),
             bands: [
@@ -591,6 +611,9 @@ impl Engine for CharmEngine {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
+        if self.dry {
+            return;
+        }
         let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
         let mut start = 0;
         while start < frames {
